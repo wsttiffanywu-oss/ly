@@ -1,4 +1,4 @@
-# ly
+# financial-resilience-canada group 2
 # Measuring Financial Resilience in Canadian Households
 
 This project develops a Financial Resilience Index (FRI) to classify Canadian households based on liquidity, debt burden, and income stability.

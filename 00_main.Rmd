@@ -1,0 +1,449 @@
+---
+title: "Risk-Based Pricing Model"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+set.seed(123)
+
+library(tidyverse)
+library(readxl)
+library(here)
+```
+# 1. Load Data
+
+```{r}
+dict <- readxl::read_excel(here::here("data", "raw", "personal_finance_dataset.xlsx"),
+                           sheet = "dictionary")
+
+finance <- readxl::read_excel(here::here("data", "raw", "personal_finance_dataset.xlsx"),
+                              sheet = "datathon_finance")
+
+glimpse(dict)
+glimpse(finance)
+```
+
+```{r}
+# 1. Create clean column names based on readable labels
+new_names <- dict$`Readable Name` %>%
+  tolower() %>%                                  # convert to lowercase
+  gsub("[^a-z0-9 ]", "", .) %>%                  # remove special characters
+  gsub(" +", "_", .)                             # replace spaces with underscore
+
+# 2. Replace original column names
+colnames(finance) <- new_names
+
+# 3. Inspect updated structure
+glimpse(finance)
+```
+
+```{r}
+# Remove column(s) with missing or blank names
+finance <- finance[, !(is.na(colnames(finance)) | colnames(finance) == "")]
+
+# Verify
+ncol(finance)
+colnames(finance)
+```
+
+```{r}
+
+# --- Construct the five core financial metrics ---
+
+finance <- finance %>%
+  mutate(
+    # Total outstanding debt
+    total_debt = mortgage_debt +
+                 student_loan_debt +
+                 credit_card_debt +
+                 line_of_credit_debt,
+
+    # Monthly income (after tax)
+    monthly_income = aftertax_income / 12,
+
+    # Liquid assets
+    liquid_assets = bank_deposits + tfsa_balance,
+
+    # Debt-to-Income ratio (DTI)
+    dti = if_else(aftertax_income > 0,
+                  total_debt / aftertax_income,
+                  NA_real_),
+
+    # Liquidity in months
+    liquidity_months = if_else(monthly_income > 0,
+                               liquid_assets / monthly_income,
+                               NA_real_)
+  )
+```
+
+```{r}
+
+# Log transform (handle heavy tails properly)
+
+finance <- finance %>%
+  mutate(
+    # DTI (positive variable)
+    dti_log = log(dti + 1),
+
+    # Liquidity (trim negatives before log)
+    liquidity_trim = pmax(liquidity_months, 0),
+    liquidity_log  = log(liquidity_trim + 1),
+
+    # Net worth (signed log transformation)
+    networth_log = sign(net_worth) *
+                   log(abs(net_worth) + 1)
+  )
+
+```
+
+```{r}
+
+# Winsorize (after log; more stable)
+# Winsorization helper function
+winsorize <- function(x, p = 0.01) {
+  q <- quantile(x, probs = c(p, 1 - p), na.rm = TRUE)
+  x[x < q[1]] <- q[1]
+  x[x > q[2]] <- q[2]
+  x
+}
+
+# Apply winsorization
+finance <- finance %>%
+  mutate(
+    dti_w       = winsorize(dti_log, p = 0.01),
+    liquidity_w = winsorize(liquidity_log, p = 0.01),
+    networth_w  = winsorize(networth_log, p = 0.01)
+  )
+```
+
+# Z-score standardization + Risk Index
+
+\[
+Risk = z_{DTI} - z_{Liquidity} - z_{NetWorth}
+\]
+
+```{r}
+# --- Z-score standardization ---
+
+finance <- finance %>%
+  mutate(
+    z_dti       = as.numeric(scale(dti_w)),
+    z_liquidity = as.numeric(scale(liquidity_w)),
+    z_networth  = as.numeric(scale(networth_w)),
+
+    # Risk index construction
+    risk_index  = z_dti - z_liquidity - z_networth
+  )
+
+summary(finance$risk_index)
+
+#set risk_z
+finance <- finance %>%
+  mutate(
+    risk_z = as.numeric(scale(risk_index))
+  )
+```
+
+# Plot High-Risk vs Normal Population
+
+```{r}
+# Plot overall distribution of Risk Index
+ggplot(finance %>% filter(!is.na(risk_z)),
+       aes(x = risk_z)) +
+
+  # Histogram
+  geom_histogram(aes(y = ..density..),
+                 bins = 60,
+                 fill = "skyblue",
+                 alpha = 0.7,
+                 color = "white") +
+
+  # Standard normal curve
+  stat_function(fun = dnorm,
+                args = list(mean = 0, sd = 1),
+                color = "lightgreen",
+                linewidth = 1.3) +
+
+  # 2 SD threshold
+  geom_vline(xintercept = 2,
+             linetype = "dashed",
+             color = "#C0392B",
+             linewidth = 1.2) +
+
+  labs(
+    title = "Standardized Risk Distribution",
+    subtitle = "Dashed line marks 2 standard deviations above the mean",
+    x = "Risk Score (Z)",
+    y = "Density"
+  ) +
+
+  theme_minimal(base_size = 14)
+```
+
+# Risk Index Across Age Groups
+
+```{r}
+ggplot(finance, aes(x = factor(age_group), y = risk_z)) +
+  geom_boxplot(fill = "skyblue", alpha = 0.8) +
+  labs(
+    title = "Risk Index Across Age Groups",
+    x = "Age Group",
+    y = "Standardized Risk (Z)"
+  ) +
+  theme_minimal(base_size = 13)
+```
+```{r}
+# DTI Across Age Groups
+p2 <- ggplot(finance, aes(x = factor(age_group), y = dti_log)) +
+  geom_boxplot(fill = "pink", alpha = 0.8, outlier.alpha = 0.3) +
+  labs(
+    title = "Debt-to-Income (Log) Across Age Groups",
+    x = "Age Group",
+    y = "Log DTI"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+p2
+```
+
+```{r}
+#Liquidity Across Age Groups
+p3 <- ggplot(finance, aes(x = factor(age_group), y = liquidity_log)) +
+  geom_boxplot(fill = "darkgreen", alpha = 0.8, outlier.alpha = 0.3) +
+  labs(
+    title = "Liquidity Buffer (Log) Across Age Groups",
+    x = "Age Group",
+    y = "Log Liquidity"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+p3
+```
+
+```{r}
+#Net Worth Across Age Groups
+p4 <- ggplot(finance, aes(x = factor(age_group), y = networth_log)) +
+  geom_boxplot(fill = "#659", alpha = 0.8, outlier.alpha = 0.3) +
+  labs(
+    title = "Net Worth (Log) Across Age Groups",
+    x = "Age Group",
+    y = "Log Net Worth"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+p4
+```
+
+```{r}
+# =========================
+# Multivariate regression: demographic factors vs risk (risk_z)
+# =========================
+
+library(dplyr)
+library(ggplot2)
+
+# ---- (Optional) If you DON'T have risk_z yet, create it from risk_index ----
+# finance <- finance %>%
+#   mutate(
+#     risk_z = as.numeric(scale(risk_index))
+#   )
+
+# ---- 1) Pick demographic variables (you can add/remove here) ----
+# NOTE: Treat them as categorical with factor() unless truly continuous.
+demo_vars <- c(
+  "age_group",
+  "education_level",
+  "family_type",
+  "home_ownership",
+  "work_status_2022",
+  "number_of_earners",
+  "province"
+)
+
+# ---- 2) Keep only needed columns & drop missing ----
+# (Dropping NA is simplest + stable; you can swap to imputation later if needed.)
+df_lm <- finance %>%
+  select(risk_z, all_of(demo_vars)) %>%
+  filter(!is.na(risk_z))
+
+# Drop rows with NA in any selected demographic var
+for (v in demo_vars) {
+  df_lm <- df_lm %>% filter(!is.na(.data[[v]]))
+}
+
+# ---- 3) Build formula programmatically ----
+rhs <- paste0("factor(", demo_vars, ")", collapse = " + ")
+form <- as.formula(paste("risk_z ~", rhs))
+
+# ---- 4) Fit model ----
+m1 <- lm(form, data = df_lm)
+
+# ---- 5) Model summary (R^2, coefficients, etc.) ----
+summary(m1)
+
+# ---- 6) Clean coefficient table with 95% CI ----
+coef_tab <- data.frame(
+  term = names(coef(m1)),
+  estimate = as.numeric(coef(m1)),
+  confint(m1)
+)
+names(coef_tab)[3:4] <- c("ci_low", "ci_high")
+
+# Add p-values from summary
+sm <- summary(m1)$coefficients
+p_tab <- data.frame(term = rownames(sm), p_value = sm[, 4])
+coef_tab <- coef_tab %>% left_join(p_tab, by = "term")
+
+# View top effects by absolute size (excluding intercept)
+coef_tab %>%
+  filter(term != "(Intercept)") %>%
+  mutate(abs_est = abs(estimate)) %>%
+  arrange(desc(abs_est)) %>%
+  head(20)
+
+# ---- 7) Overall significance of each factor (partial F-tests) ----
+# This answers: "Does this whole demographic factor matter after controlling others?"
+anova(m1)
+
+# If you want Type II/III style tests, you'd use car::Anova(), but keep it simple/robust.
+
+# ---- 8) (Optional) Predicted risk by group (example: work_status_2022) ----
+# This gives a clean "adjusted" comparison holding other vars constant.
+# We'll compute fitted values and then average by group.
+
+df_lm <- df_lm %>%
+  mutate(pred_risk = predict(m1, newdata = df_lm))
+
+df_lm %>%
+  group_by(work_status_2022) %>%
+  summarise(
+    mean_pred_risk = mean(pred_risk),
+    n = n()
+  ) %>%
+  arrange(desc(mean_pred_risk))
+
+# ---- 9) (Optional) Quick coefficient plot (top 15 by abs size) ----
+topk <- coef_tab %>%
+  filter(term != "(Intercept)") %>%
+  mutate(abs_est = abs(estimate)) %>%
+  arrange(desc(abs_est)) %>%
+  head(15)
+
+ggplot(topk, aes(x = reorder(term, estimate), y = estimate)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
+  coord_flip() +
+  labs(
+    title = "Top Demographic Effects on Risk (Multivariate OLS)",
+    x = "Coefficient (vs baseline level)",
+    y = "Effect on risk_z (standard deviations)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+# --- Libraries ---
+library(dplyr)
+library(ggplot2)
+library(forcats)
+
+# --- 1) Build risk group from risk_z (Z-score of risk_index) ---
+# ------------------------------------------------------------
+# Risk Segmentation Using Quantile-Based Thresholds
+#
+# Instead of defining "High Risk" using fixed standard deviation 
+# cutoffs (e.g., > 2 SD), we segment risk based on empirical 
+# percentiles of the standardized risk score (risk_z).
+#
+# Rationale:
+# 1. Standard deviation thresholds often produce highly imbalanced 
+#    groups (e.g., ~95% classified as medium risk), which limits 
+#    interpretability in demographic comparisons.
+# 2. Quantile-based segmentation ensures sufficient representation 
+#    in each risk tier, enabling clearer cross-group comparisons.
+# 3. This approach aligns with common business risk-tier frameworks 
+#    (e.g., top 20% defined as high risk).
+#
+# Here:
+#   - High Risk  = top 20% of risk_z
+#   - Low Risk   = bottom 20%
+#   - Medium Risk = middle 60%
+# ------------------------------------------------------------
+q20 <- quantile(finance$risk_z, 0.20, na.rm = TRUE)
+q80 <- quantile(finance$risk_z, 0.80, na.rm = TRUE)
+
+finance <- finance %>%
+  mutate(
+    risk_group = case_when(
+      risk_z <= q20 ~ "Low Risk",
+      risk_z >= q80 ~ "High Risk",
+      TRUE ~ "Medium Risk"
+    ),
+    risk_group = factor(risk_group, 
+                        levels = c("Low Risk","Medium Risk","High Risk"))
+  )
+
+# --- 2) A safe plotting function: 100% stacked bar (proportions) ---
+plot_risk_prop <- function(df, x_var, x_label, title_text) {
+  ggplot(df, aes(x = factor(.data[[x_var]]), fill = risk_group)) +
+    geom_bar(position = "fill", width = 0.85, na.rm = TRUE) +
+    scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+    labs(
+      title = title_text,
+      x = x_label,
+      y = "Proportion",
+      fill = "Risk Group"
+    ) +
+    theme_minimal(base_size = 13) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      panel.grid.minor = element_blank()
+    )
+}
+
+# --- 3) Make the 4 plots ---
+p_home <- plot_risk_prop(
+  finance, "home_ownership",
+  "Home Ownership",
+  "Risk Distribution Across Home Ownership"
+)
+
+p_age <- plot_risk_prop(
+  finance, "age_group",
+  "Age Group",
+  "Risk Distribution Across Age Groups"
+)
+
+p_edu <- plot_risk_prop(
+  finance, "education_level",
+  "Education Level",
+  "Risk Distribution Across Education Level"
+)
+
+p_family <- plot_risk_prop(
+  finance, "family_type",
+  "Family Type",
+  "Risk Distribution Across Family Type"
+)
+
+# --- 4) Print them ---
+p_home
+p_age
+p_edu
+p_family
+```
+
